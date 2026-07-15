@@ -1,0 +1,17 @@
+# Keep the build context small: source + the committed music track only.
+.git
+build/
+dist/
+tools/bigpemu/
+*.o
+*.elf
+*.cof
+*.bin
+*.map
+*.ppm
+__pycache__/
+*.pyc
+.claude/
+
+# host output folder from build.sh
+TinyIsland-Jaguar/

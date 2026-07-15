@@ -1,0 +1,31 @@
+# build artifacts
+build/
+dist/
+*.o
+*.elf
+*.cof
+*.bin
+*.map
+__pycache__/
+*.pyc
+# machine-local BigPEmu wrapper (shared queue lives outside the repo)
+tools/bigpemu/
+# render-gate previews / captures
+*.ppm
+# audio sources: the title track is committed (see res/music/, authored by
+# the project owner). Other stray WAV/WAVs stay out of the repo.
+*.wav
+*.WAV
+!res/music/midnight_coffee.wav
+# Claude Code session state
+.claude/
+
+# private engineering notes (kept local, not published)
+CLAUDE.md
+
+# GameDrive export folder (build.sh / docker output)
+TinyIsland-Jaguar/
+
+# packaged GameDrive deliverable (build artifact)
+TinyIsland-GameDrive.zip
+*.zip

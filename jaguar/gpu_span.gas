@@ -1,0 +1,1614 @@
+; gpu_span.gas - Tom GPU voxel engine. The 68000 renders NOTHING.
+;
+; One launch per frame. Input is a SCALAR param block (no packet list):
+; camera basis, camera block, radius, pointers to world.c's exposed-face
+; pool, and the two band colors. Tom draws the sky/ground bands, then
+; WALKS the pool itself - for every column in radius it streams that
+; column's face records, expands each to four world verts via the corner
+; table, transforms world->view by the camera basis, near/lateral-clips,
+; projects (pitch-sheared), winding-culls (this also drops back-faces),
+; edge-walks and fills. The 68000 only wrote the param block and kicked.
+;
+; Adapted from a proven prior span kernel's gpu_span.gas: the clip/project/wind/edge-walk/
+; blit and the fmul/fdiv/recip/clip subroutines are that kernel's, proven
+; verbatim; the front-end (param block, band fills, pool walk, per-vertex
+; world->view transform + block/face expansion) is new.
+;
+; Param block (32-bit big-endian words) at the pointer the 68000 passes:
+;   [0] framebuffer   [1] camx [2] camz [3] camy
+;   [4] right_x [5] right_z [6] fwd_x [7] fwd_z
+;   [8] projection center-Y (16.16 = (120+pitch)<<16)
+;   [9] camera block x  [10] camera block z  [11] radius (0 = self-test)
+;   [12] face-pool ptr  [13] col-start ptr
+;   [14] horizon row (int)  [15] sky color32  [16] ground color32
+; Pool record (world.c): y<<19 | face<<16 | color.  col_start[c] ..
+; col_start[c+1] is column c's slice; column index = z*64 + x.
+;
+; Hazard rules: 2 nops after every jr/jump; >=2 instrs after a load before
+; use; 2 nops after mult; div dest scoreboarded; no forward jr.
+;
+; Params at $F03F00: [0] param-block address, [1] mailbox address.
+; Mailbox (DRAM): [0] done magic, [1] hello, [2] span count, [3] faces.
+
+G_CTRL		.equ	$F02114
+G_DIVCTRL	.equ	$F0211C
+A1_BASE		.equ	$F02200
+A1_FLAGS	.equ	$F02204
+A1_PIXEL	.equ	$F0220C
+A1_STEP		.equ	$F02210
+B_CMD		.equ	$F02238
+B_COUNT		.equ	$F0223C
+B_SRCD		.equ	$F02240
+B_SRCD1		.equ	$F02244
+
+A1F_VAL		.equ	$00014220	; PIX16 | WID320 | XADDPIX
+A1F_PHR		.equ	$00004220	; PIX16 | WID320 | XADDPHR (phrase)
+BCMD_SPAN	.equ	$01800000	; LFU = source
+BCMD_BAND	.equ	$01800200	; + UPDA1
+A1STEP_BAND	.equ	$0001FEC0	; y+1, x-320
+; --- CRY Gouraud: chroma in B_PATD (Y=0), Blitter fills the Y byte per span ---
+B_PATD		.equ	$F02268
+B_PATD1		.equ	$F0226C
+B_IINC		.equ	$F02270		; per-pixel intensity step (0 = flat per row)
+B_I3		.equ	$F0227C		; start intensity (the Y term, <<16 fixed)
+BCMD_GOUR	.equ	$00011000	; PATDSEL | GOURD
+
+PARAMS		.equ	$F03F00
+; VX/VY/VZ hold only the 4 pre-clip verts (16 B each), so they are relocated
+; into the data-region gaps ($F03F84-9B and $F03FD8-FFF) to free the low SRAM
+; ($F03E00-E5F) for CODE - the cap rises 3584 -> 3680 with no logic change.
+VX_BUF		.equ	$F03FD8
+VY_BUF		.equ	$F03FE8
+VZ_BUF		.equ	$F03F84
+CLX_BUF		.equ	$F03E60
+CLY_BUF		.equ	$F03E80
+CLZ_BUF		.equ	$F03EA0
+C2X_BUF		.equ	$F03EC0
+C2Y_BUF		.equ	$F03EE0
+C2Z_BUF		.equ	$F03F08
+SX_BUF		.equ	$F03F28
+SY_BUF		.equ	$F03F48
+CAMX		.equ	$F03F68
+CAMZ		.equ	$F03F6C
+RGX		.equ	$F03F70
+RGZ		.equ	$F03F74
+FWX		.equ	$F03F78
+FWZ		.equ	$F03F7C
+CENTY		.equ	$F03F80
+CAMY		.equ	$F03F9C
+POOL		.equ	$F03FA0
+COLS		.equ	$F03FA4
+WK_X		.equ	$F03FA8
+WK_Z		.equ	$F03FAC
+WK_X0		.equ	$F03FB0
+WK_X1		.equ	$F03FB4
+WK_Z0		.equ	$F03FB8
+WK_Z1		.equ	$F03FBC
+WK_K		.equ	$F03FC0
+WK_E		.equ	$F03FC4
+YTS		.equ	$F03FC8		; per-face top screen row, for the black-edge test
+WK_D		.equ	$F03FCC
+WK_CBX		.equ	$F03FD0
+WK_CBZ		.equ	$F03FD4
+
+NEAR_Z		.equ	$4000
+MAGIC_HELLO	.equ	$71510001
+MAGIC_DONE	.equ	$7151D05E
+
+	.gpu
+	.org	$F03000
+
+gpustart:
+	movei	#PARAMS,r1
+	nop
+	load	(r1),r4			; r4 = param block
+	addq	#4,r1
+	load	(r1),r30		; r30 = mailbox
+	nop
+	nop
+	movei	#MAGIC_HELLO,r0
+	move	r30,r1
+	addq	#4,r1
+	store	r0,(r1)			; mailbox[1] = hello
+
+	movei	#G_DIVCTRL,r1
+	moveq	#1,r0
+	store	r0,(r1)			; 16.16 divide mode
+
+	moveq	#0,r31			; span counter
+
+	load	(r4),r0			; [0] fb
+	addq	#4,r4
+	movei	#A1_BASE,r1
+	store	r0,(r1)
+	movei	#A1_FLAGS,r1
+	movei	#A1F_VAL,r0
+	store	r0,(r1)
+	; [1..8] camera -> CAMX..CENTY
+	load	(r4),r0			; camx
+	addq	#4,r4
+	movei	#CAMX,r1
+	store	r0,(r1)
+	load	(r4),r0			; camz
+	addq	#4,r4
+	movei	#CAMZ,r1
+	store	r0,(r1)
+	load	(r4),r0			; camy
+	addq	#4,r4
+	movei	#CAMY,r1
+	store	r0,(r1)
+	load	(r4),r0			; right_x
+	addq	#4,r4
+	movei	#RGX,r1
+	store	r0,(r1)
+	load	(r4),r0			; right_z
+	addq	#4,r4
+	movei	#RGZ,r1
+	store	r0,(r1)
+	load	(r4),r0			; fwd_x
+	addq	#4,r4
+	movei	#FWX,r1
+	store	r0,(r1)
+	load	(r4),r0			; fwd_z
+	addq	#4,r4
+	movei	#FWZ,r1
+	store	r0,(r1)
+	load	(r4),r0			; center-Y
+	addq	#4,r4
+	movei	#CENTY,r1
+	store	r0,(r1)
+	; [9] cam block x  [10] cam block z  [11] radius
+	load	(r4),r5			; cam_bx
+	addq	#4,r4
+	load	(r4),r6			; cam_bz
+	addq	#4,r4
+	load	(r4),r7			; radius
+	addq	#4,r4
+	; [12] pool ptr  [13] cols ptr
+	load	(r4),r0			; pool
+	addq	#4,r4
+	movei	#POOL,r1
+	store	r0,(r1)
+	load	(r4),r0			; cols
+	addq	#4,r4
+	movei	#COLS,r1
+	store	r0,(r1)
+	; [14] horizon  [15] sky32  [16] gnd32
+	load	(r4),r8			; [14] horizon
+	addq	#4,r4
+	load	(r4),r9			; [15] sky32
+	addq	#4,r4
+	load	(r4),r10		; [16] gnd32
+	nop
+
+	; radius 0 = self-test (empty batch): straight to done
+	cmpq	#0,r7
+	movei	#all_done,r22
+	jump	EQ,(r22)
+	nop
+	nop
+
+	; ---- sky band: rows 0 .. horizon ----
+	moveq	#0,r0
+	move	r8,r1
+	move	r9,r2
+	movei	#bnd_sky,r28
+	movei	#fill_band,r22
+	jump	T,(r22)
+	nop
+	nop
+bnd_sky:
+	; ---- ground band: rows horizon .. 240 ----
+	move	r8,r0
+	movei	#240,r1
+	move	r10,r2
+	movei	#bnd_gnd,r28
+	movei	#fill_band,r22
+	jump	T,(r22)
+	nop
+	nop
+bnd_gnd:
+	; ---- radius box bounds, clamped to [0,63] ----
+	; x0 = max(0, cbx-rad)
+	move	r5,r0
+	sub	r7,r0
+	move	r0,r1
+	sharq	#31,r1
+	not	r1
+	and	r1,r0			; max(0, .)
+	movei	#WK_X0,r1
+	store	r0,(r1)
+	movei	#WK_X,r1
+	store	r0,(r1)			; WK_X = x0
+	; x1 = min(63, cbx+rad): t = (cbx+rad) - 63; if t>0 subtract t
+	move	r5,r0
+	add	r7,r0			; cbx+rad
+	movei	#63,r2
+	move	r0,r3
+	sub	r2,r3			; t = v - 63
+	move	r3,r1
+	sharq	#31,r1
+	not	r1			; mask if t>0
+	and	r1,r3
+	sub	r3,r0			; min(63, v)
+	movei	#WK_X1,r1
+	store	r0,(r1)
+	; z0 = max(0, cbz-rad)
+	move	r6,r0
+	sub	r7,r0
+	move	r0,r1
+	sharq	#31,r1
+	not	r1
+	and	r1,r0
+	movei	#WK_Z0,r1
+	store	r0,(r1)
+	movei	#WK_Z,r1
+	store	r0,(r1)			; WK_Z = z0
+	; z1 = min(63, cbz+rad)
+	move	r6,r0
+	add	r7,r0
+	movei	#63,r2
+	move	r0,r3
+	sub	r2,r3
+	move	r3,r1
+	sharq	#31,r1
+	not	r1
+	and	r1,r3
+	sub	r3,r0
+	movei	#WK_Z1,r1
+	store	r0,(r1)
+	; ring state: cam block + start at the outermost ring (d = radius)
+	movei	#WK_CBX,r1
+	store	r5,(r1)
+	movei	#WK_CBZ,r1
+	store	r6,(r1)
+	movei	#WK_D,r1
+	store	r7,(r1)
+
+;---------------------------------------------------------------------
+; walk_col: process column (WK_X,WK_Z) only if its Chebyshev distance
+; from the camera equals the current ring WK_D - so columns are visited
+; ring by ring, outer (far) first, giving a back-to-front paint order.
+walk_col:
+	; dx = |WK_X - cbx|
+	movei	#WK_X,r1
+	load	(r1),r5
+	movei	#WK_CBX,r1
+	load	(r1),r0
+	nop
+	sub	r0,r5			; WK_X - cbx
+	abs	r5
+	; dz = |WK_Z - cbz|
+	movei	#WK_Z,r1
+	load	(r1),r6
+	movei	#WK_CBZ,r1
+	load	(r1),r0
+	nop
+	sub	r0,r6			; WK_Z - cbz
+	abs	r6
+	; cheb = max(dx,dz)
+	cmp	r5,r6			; r6 - r5
+	movei	#wc_max,r22
+	jump	PL,(r22)		; dz >= dx
+	nop
+	nop
+	move	r5,r6			; cheb = dx
+wc_max:
+	movei	#WK_D,r1
+	load	(r1),r0
+	nop
+	nop
+	cmp	r0,r6			; cheb - d
+	movei	#walk_advance,r22
+	jump	NE,(r22)		; not on this ring: skip column
+	nop
+	nop
+	; on-ring: load this column's record slice [s,e)
+	movei	#WK_Z,r1
+	load	(r1),r0			; z
+	movei	#WK_X,r1
+	load	(r1),r2			; x
+	shlq	#6,r0			; z*64
+	add	r2,r0			; ci
+	movei	#COLS,r1
+	load	(r1),r3			; cols base
+	move	r0,r2
+	shlq	#2,r2
+	add	r3,r2			; &cols[ci]
+	load	(r2),r5			; s
+	addq	#4,r2
+	load	(r2),r6			; e
+	movei	#WK_K,r1
+	store	r5,(r1)
+	movei	#WK_E,r1
+	store	r6,(r1)
+	; fall into walk_rec
+
+;---------------------------------------------------------------------
+; walk_rec: process one record (or advance the column). All walk state
+; is in SRAM because the raster pipeline clobbers the register file.
+walk_rec:
+	movei	#WK_K,r1
+	load	(r1),r0			; k
+	movei	#WK_E,r1
+	load	(r1),r2			; e
+	nop
+	cmp	r2,r0			; k - e
+	movei	#walk_advance,r22
+	jump	PL,(r22)		; k >= e: column done
+	nop
+	nop
+	; rec = pool[k]
+	movei	#POOL,r1
+	load	(r1),r3
+	move	r0,r2
+	shlq	#2,r2
+	add	r3,r2
+	load	(r2),r5			; r5 = record
+	addq	#1,r0
+	movei	#WK_K,r1
+	store	r0,(r1)			; k++
+	; unpack: by = (rec>>19)&31
+	move	r5,r9
+	shrq	#19,r9
+	movei	#31,r1
+	and	r1,r9
+	; face -> r0 ; color32 -> r7
+	move	r5,r0
+	shrq	#16,r0
+	moveq	#7,r1
+	and	r1,r0			; face
+	move	r0,r4			; keep face id for the back-face pre-cull
+	move	r5,r7
+	movei	#$FFFF,r1
+	and	r1,r7			; color
+	move	r7,r1
+	shlq	#16,r1
+	or	r1,r7			; color32
+	; facetab[face] -> r11
+	shlq	#2,r0
+	movei	#facetab,r1
+	add	r0,r1
+	load	(r1),r11
+	; bx = WK_X, bz = WK_Z
+	movei	#WK_X,r1
+	load	(r1),r8
+	movei	#WK_Z,r1
+	load	(r1),r10
+	moveq	#4,r6			; n = 4 for the pipeline
+	; camera params -> r16-r21,r23
+	movei	#CAMX,r0
+	load	(r0),r20
+	movei	#CAMZ,r0
+	load	(r0),r21
+	movei	#RGX,r0
+	load	(r0),r16
+	movei	#RGZ,r0
+	load	(r0),r17
+	movei	#FWX,r0
+	load	(r0),r18
+	movei	#FWZ,r0
+	load	(r0),r19
+	movei	#CAMY,r0
+	load	(r0),r23
+	; --- back-face pre-cull: drop faces pointing away from the eye BEFORE
+	;     the transform + clip (the winding cull is post-projection - far too
+	;     late). r4=face, r8/r9/r10=bx/by/bz, r20/r21/r23=camx/camz/camy. ---
+	move	r4,r0
+	shrq	#1,r0			; axis: 0=y 1=x 2=z
+	move	r9,r1			; default axis 0 (y): bc=by
+	move	r23,r2			; cc=camy
+	cmpq	#1,r0
+	movei	#pc_notx,r22
+	jump	NE,(r22)
+	nop
+	nop
+	move	r8,r1			; axis 1 (x): bc=bx
+	move	r20,r2			; cc=camx
+pc_notx:
+	cmpq	#2,r0
+	movei	#pc_have,r22
+	jump	NE,(r22)
+	nop
+	nop
+	move	r10,r1			; axis 2 (z): bc=bz
+	move	r21,r2			; cc=camz
+pc_have:
+	moveq	#1,r3
+	and	r4,r3			; s = face&1  (0 = +face, 1 = -face)
+	moveq	#1,r0
+	sub	r3,r0			; bit = 1-s  (+face plane is at bc+1)
+	add	r1,r0			; bc + bit
+	shlq	#16,r0			; plane (16.16)
+	sub	r0,r2			; diff = cc - plane
+	neg	r3			; mask = -s (0 or -1)
+	xor	r3,r2
+	sub	r3,r2			; d = (+face) diff : (-face) -diff
+	movei	#walk_rec,r22
+	jump	MI,(r22)		; d < 0: back-facing -> skip to next record
+	nop
+	nop
+	; else visible: fall into expand
+	move	r5,r4			; W = record bits 24-30 (bit 31 = water flag)
+	shlq	#1,r4			; drop bit 31, then bits 24-30 -> 0-6
+	shrq	#25,r4
+
+;---------------------------------------------------------------------
+; expand: build 4 world verts from block+face codes and transform to
+; view. r8=bx r9=by r10=bz r11=corner codes r7=color32 (survives);
+; camera in r16-r21,r23. Writes VX/VY/VZ then falls into the pipeline.
+	movei	#VX_BUF,r12
+	movei	#VY_BUF,r13
+	movei	#VZ_BUF,r14
+	moveq	#4,r15
+expand:
+	move	r11,r29			; code = codes & 0xFF
+	movei	#$FF,r1
+	and	r1,r29
+	shrq	#8,r11
+	; vy = (by + ybit)<<16 - camy
+	move	r29,r0
+	shrq	#1,r0
+	moveq	#1,r1
+	and	r1,r0
+	add	r9,r0
+	shlq	#16,r0
+	sub	r23,r0
+	store	r0,(r13)
+	addq	#4,r13
+	; rx = (bx + xbit*W)<<16 - camx   (W in r4: greedy x-run stretches the quad)
+	move	r29,r0
+	moveq	#1,r1
+	and	r1,r0			; xbit (0 or 1)
+	neg	r0			; 0 or -1
+	and	r4,r0			; xbit ? W : 0
+	add	r8,r0			; bx + xbit*W
+	shlq	#16,r0
+	sub	r20,r0
+	move	r0,r24			; rx
+	; rz = (bz + zbit)<<16 - camz
+	move	r29,r0
+	shrq	#2,r0
+	moveq	#1,r1
+	and	r1,r0
+	add	r10,r0
+	shlq	#16,r0
+	sub	r21,r0
+	move	r0,r25			; rz
+	; vx = fmul(rx,rgx) + fmul(rz,rgz)
+	move	r24,r0
+	move	r16,r1
+	movei	#ev1,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+ev1:
+	move	r0,r29
+	move	r25,r0
+	move	r17,r1
+	movei	#ev2,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+ev2:
+	add	r29,r0
+	store	r0,(r12)
+	addq	#4,r12
+	; vz = fmul(rx,fwx) + fmul(rz,fwz)
+	move	r24,r0
+	move	r18,r1
+	movei	#ev3,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+ev3:
+	move	r0,r29
+	move	r25,r0
+	move	r19,r1
+	movei	#ev4,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+ev4:
+	add	r29,r0
+	store	r0,(r14)
+	addq	#4,r14
+	subq	#1,r15
+	movei	#expand,r22
+	jump	NE,(r22)
+	nop
+	nop
+
+pipeline:
+	; ---- frustum clip: near, left, right (every face; the all-inside
+	; fast path was dropped to fit SRAM - clip handles those too) ----
+	movei	#VX_BUF,r10
+	movei	#VY_BUF,r11
+	movei	#VZ_BUF,r12
+	movei	#CLX_BUF,r13
+	movei	#CLY_BUF,r14
+	movei	#CLZ_BUF,r15
+	move	r6,r16
+	moveq	#0,r17
+	movei	#clip1_ret,r24
+	movei	#clip_pass,r22
+	jump	T,(r22)
+	nop
+	nop
+clip1_ret:
+	cmpq	#3,r9
+	movei	#next_poly,r22
+	jump	MI,(r22)
+	nop
+	nop
+	movei	#CLX_BUF,r10
+	movei	#CLY_BUF,r11
+	movei	#CLZ_BUF,r12
+	movei	#C2X_BUF,r13
+	movei	#C2Y_BUF,r14
+	movei	#C2Z_BUF,r15
+	move	r9,r16
+	moveq	#1,r17
+	movei	#clip2_ret,r24
+	movei	#clip_pass,r22
+	jump	T,(r22)
+	nop
+	nop
+clip2_ret:
+	cmpq	#3,r9
+	movei	#next_poly,r22
+	jump	MI,(r22)
+	nop
+	nop
+	movei	#C2X_BUF,r10
+	movei	#C2Y_BUF,r11
+	movei	#C2Z_BUF,r12
+	movei	#CLX_BUF,r13
+	movei	#CLY_BUF,r14
+	movei	#CLZ_BUF,r15
+	move	r9,r16
+	moveq	#2,r17
+	movei	#clip3_ret,r24
+	movei	#clip_pass,r22
+	jump	T,(r22)
+	nop
+	nop
+clip3_ret:
+	cmpq	#3,r9
+	movei	#next_poly,r22
+	jump	MI,(r22)
+	nop
+	nop
+	movei	#CLX_BUF,r14
+	movei	#CLY_BUF,r15
+	movei	#CLZ_BUF,r16
+proj_entry:
+	; ---- project ----
+	moveq	#0,r8
+proj_loop:
+	cmp	r9,r8
+	movei	#proj_done,r22
+	jump	EQ,(r22)
+	nop
+	nop
+	move	r8,r1
+	shlq	#2,r1
+	move	r16,r0
+	add	r1,r0
+	load	(r0),r0
+	nop
+	nop
+	movei	#prj_r1,r28
+	movei	#sub_recip,r22
+	jump	T,(r22)
+	nop
+	nop
+prj_r1:
+	move	r0,r12
+	move	r8,r1
+	shlq	#2,r1
+	move	r14,r0
+	add	r1,r0
+	load	(r0),r0
+	move	r12,r1
+	nop
+	movei	#prj_r2,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+prj_r2:
+	move	r0,r1
+	shlq	#7,r0
+	shlq	#5,r1
+	add	r1,r0
+	movei	#$A00000,r1
+	add	r1,r0
+	move	r8,r1
+	shlq	#2,r1
+	movei	#SX_BUF,r2
+	add	r1,r2
+	store	r0,(r2)
+	move	r15,r0
+	add	r1,r0
+	load	(r0),r0
+	move	r12,r1
+	nop
+	movei	#prj_r3,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+prj_r3:
+	; clamp ry to [-16,16]: pure overflow guard on ry*160 below (voxels have
+	; no vertical clip plane, so a high camera makes ry huge and it overflows,
+	; hanging the edge walk). Winding area stays in int32 at this bound.
+	movei	#$100000,r1
+	move	r0,r2
+	sub	r1,r2
+	move	r2,r3
+	sharq	#31,r3
+	not	r3
+	and	r3,r2
+	sub	r2,r0
+	move	r0,r2
+	add	r1,r2
+	move	r2,r3
+	sharq	#31,r3
+	and	r3,r2
+	sub	r2,r0
+	move	r0,r1
+	shlq	#7,r0
+	shlq	#5,r1
+	add	r1,r0
+	move	r0,r2
+	movei	#CENTY,r0
+	load	(r0),r0
+	nop
+	nop
+	sub	r2,r0
+	move	r8,r1
+	shlq	#2,r1
+	movei	#SY_BUF,r2
+	add	r1,r2
+	store	r0,(r2)
+	addq	#1,r8
+	movei	#proj_loop,r22
+	jump	T,(r22)
+	nop
+	nop
+proj_done:
+	move	r9,r6
+
+	; ---- winding ----
+	moveq	#0,r8
+	moveq	#0,r13
+wind_loop:
+	cmp	r6,r8
+	movei	#wind_done,r22
+	jump	EQ,(r22)
+	nop
+	nop
+	move	r8,r18
+	addq	#1,r18
+	cmp	r6,r18
+	movei	#wnd_j,r22
+	jump	NE,(r22)
+	nop
+	nop
+	moveq	#0,r18
+wnd_j:
+	move	r8,r1
+	shlq	#2,r1
+	movei	#SX_BUF,r0
+	add	r1,r0
+	load	(r0),r0
+	move	r18,r2
+	shlq	#2,r2
+	movei	#SY_BUF,r1
+	add	r2,r1
+	load	(r1),r1
+	sharq	#6,r0
+	sharq	#6,r1
+	movei	#wnd_r1,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+wnd_r1:
+	add	r0,r13
+	move	r18,r1
+	shlq	#2,r1
+	movei	#SX_BUF,r0
+	add	r1,r0
+	load	(r0),r0
+	move	r8,r2
+	shlq	#2,r2
+	movei	#SY_BUF,r1
+	add	r2,r1
+	load	(r1),r1
+	sharq	#6,r0
+	sharq	#6,r1
+	movei	#wnd_r2,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+wnd_r2:
+	sub	r0,r13
+	addq	#1,r8
+	movei	#wind_loop,r22
+	jump	T,(r22)
+	nop
+	nop
+wind_done:
+	cmpq	#0,r13
+	movei	#next_poly,r22
+	jump	MI,(r22)
+	nop
+	nop
+	jump	EQ,(r22)
+	nop
+	nop
+
+	; find itop / ibot
+	moveq	#0,r20
+	moveq	#0,r21
+	movei	#SY_BUF,r23
+	load	(r23),r25
+	moveq	#1,r24
+	move	r25,r26
+scan_v:
+	cmp	r6,r24
+	movei	#scan_done,r22
+	jump	EQ,(r22)
+	nop
+	nop
+	move	r24,r0
+	shlq	#2,r0
+	add	r23,r0
+	load	(r0),r1
+	nop
+	nop
+	cmp	r25,r1
+	movei	#not_min,r22
+	jump	PL,(r22)
+	nop
+	nop
+	move	r1,r25
+	move	r24,r20
+not_min:
+	cmp	r26,r1
+	movei	#not_max,r22
+	jump	MI,(r22)
+	nop
+	nop
+	jump	EQ,(r22)
+	nop
+	nop
+	move	r1,r26
+	move	r24,r21
+not_max:
+	addq	#1,r24
+	movei	#scan_v,r22
+	jump	T,(r22)
+	nop
+	nop
+scan_done:
+	movei	#$FFFF,r0
+	add	r25,r0
+	sharq	#16,r0
+	move	r0,r10
+	move	r26,r11
+	sharq	#16,r11
+	movei	#240,r1
+	cmp	r1,r10
+	movei	#next_poly,r22
+	jump	PL,(r22)
+	nop
+	nop
+	cmpq	#0,r11
+	jump	MI,(r22)
+	nop
+	nop
+	cmp	r10,r11
+	jump	MI,(r22)
+	nop
+	nop
+	move	r10,r0
+	sharq	#31,r0
+	not	r0
+	and	r0,r10
+	movei	#239,r0
+	move	r11,r1
+	sub	r0,r1
+	move	r1,r2
+	sharq	#31,r2
+	not	r2
+	and	r2,r1
+	sub	r1,r11
+	move	r20,r12
+	move	r20,r13
+	move	r10,r14
+	move	r10,r15
+	moveq	#0,r16
+	moveq	#0,r17
+	moveq	#0,r18
+	moveq	#0,r19
+	movei	#YTS,r0
+	store	r10,(r0)		; save the face's top row for the black-edge test
+	movei	#B_CMD,r22
+pc_wait:
+	load	(r22),r0
+	nop
+	nop
+	btst	#0,r0
+	jr	EQ,pc_wait
+	nop
+	nop
+	; B_SRCD is now set PER SPAN in the span emit (black on the top/bottom row)
+
+;---------------------------------------------------------------------
+yloop:
+	movei	#-1,r9
+lchain:
+	cmp	r14,r10
+	movei	#lchain_ok,r22
+	jump	MI,(r22)
+	nop
+	nop
+	move	r12,r24
+	movei	#lc_ret,r8
+	movei	#chain_step,r22
+	jump	T,(r22)
+	nop
+	nop
+lc_ret:
+	move	r24,r12
+	move	r29,r14
+	move	r25,r16
+	move	r23,r18
+	movei	#lchain,r22
+	jump	T,(r22)
+	nop
+	nop
+lchain_ok:
+	moveq	#1,r9
+rchain:
+	cmp	r15,r10
+	movei	#rchain_ok,r22
+	jump	MI,(r22)
+	nop
+	nop
+	move	r13,r24
+	movei	#rc_ret,r8
+	movei	#chain_step,r22
+	jump	T,(r22)
+	nop
+	nop
+rc_ret:
+	move	r24,r13
+	move	r29,r15
+	move	r25,r17
+	move	r23,r19
+	movei	#rchain,r22
+	jump	T,(r22)
+	nop
+	nop
+rchain_ok:
+	cmpq	#0,r10
+	movei	#span_skip,r22
+	jump	MI,(r22)
+	nop
+	nop
+	movei	#240,r0
+	cmp	r0,r10
+	movei	#span_skip,r22
+	jump	PL,(r22)
+	nop
+	nop
+	move	r16,r24
+	sharq	#16,r24
+	move	r17,r25
+	sharq	#16,r25
+	cmp	r25,r24
+	movei	#no_swap,r22
+	jump	MI,(r22)
+	nop
+	nop
+	jump	EQ,(r22)
+	nop
+	nop
+	move	r24,r0
+	move	r25,r24
+	move	r0,r25
+no_swap:
+	cmpq	#0,r25
+	movei	#span_skip,r22
+	jump	MI,(r22)
+	nop
+	nop
+	movei	#320,r0
+	cmp	r0,r24
+	movei	#span_skip,r22
+	jump	PL,(r22)
+	nop
+	nop
+	move	r24,r0
+	sharq	#31,r0
+	not	r0
+	and	r0,r24
+	movei	#319,r0
+	move	r25,r1
+	sub	r0,r1
+	move	r1,r2
+	sharq	#31,r2
+	not	r2
+	and	r2,r1
+	sub	r1,r25
+	movei	#B_CMD,r22
+sp_wait:
+	load	(r22),r0
+	nop
+	nop
+	btst	#0,r0
+	jr	EQ,sp_wait
+	nop
+	nop
+	movei	#A1F_VAL,r0
+	movei	#A1_FLAGS,r1
+	store	r0,(r1)
+	move	r10,r0
+	shlq	#16,r0
+	or	r24,r0
+	movei	#A1_PIXEL,r1
+	store	r0,(r1)
+	move	r25,r0
+	sub	r24,r0
+	addq	#1,r0
+	movei	#$10000,r1
+	add	r1,r0
+	movei	#B_COUNT,r1
+	store	r0,(r1)
+	; --- CRY Gouraud fill: B_PATD = the face chroma with the Y bytes masked
+	;     out (0xCC00CC00); the Blitter fills the Y byte per pixel from B_I3,
+	;     which we ramp from baseY at the face top row down toward the bottom
+	;     for smooth shading (no black edges). B_IINC = 0 -> flat across a row,
+	;     so each scanline is one solid intensity, the gradient runs vertically. ---
+	movei	#$FF00FF00,r0
+	and	r7,r0			; chroma pattern, Y = 0
+	movei	#B_PATD,r1
+	store	r0,(r1)
+	movei	#B_PATD1,r1
+	store	r0,(r1)
+	moveq	#0,r0
+	movei	#B_IINC,r1
+	store	r0,(r1)			; no horizontal ramp
+	movei	#YTS,r0
+	load	(r0),r0			; yt
+	move	r7,r2			; (load-hazard fill) color32
+	shlq	#24,r2			; (fill) shift Y to the top...
+	sub	r10,r0			; yt - y   (2 instrs after the load)
+	shrq	#24,r2			; r2 = baseY = r7 & 0xFF
+	sharq	#2,r0			; (yt - y) >> 2   (<= 0)
+	add	r0,r2			; Y_row = baseY - (y - yt)/4
+	shlq	#16,r2			; B_I3 = Y_row << 16 (integer intensity)
+	movei	#B_I3,r0
+	store	r2,(r0)
+	movei	#BCMD_GOUR,r0
+	store	r0,(r22)		; r22 still = B_CMD -> starts the blit
+	addq	#1,r31
+span_skip:
+	add	r18,r16
+	add	r19,r17
+	addq	#1,r10
+	cmp	r11,r10
+	movei	#yloop,r22
+	jump	MI,(r22)
+	nop
+	nop
+	jump	EQ,(r22)
+	nop
+	nop
+	movei	#next_poly,r22
+	jump	T,(r22)
+	nop
+	nop
+
+;---------------------------------------------------------------------
+next_poly:
+	movei	#walk_rec,r22
+	jump	T,(r22)
+	nop
+	nop
+
+;---------------------------------------------------------------------
+; walk_advance: step (x,z) through the radius box; when a box is fully
+; scanned drop to the next inner ring (WK_D--). walk_col filters each
+; visited column by Chebyshev == WK_D, so this scans outer rings first.
+walk_advance:
+	movei	#WK_X,r1
+	load	(r1),r0			; x
+	movei	#WK_X1,r1
+	load	(r1),r2			; x1
+	nop
+	addq	#1,r0			; x++
+	cmp	r2,r0			; x - x1
+	movei	#wa_setx,r22
+	jump	MI,(r22)		; x < x1
+	nop
+	nop
+	jump	EQ,(r22)		; x == x1
+	nop
+	nop
+	; x > x1: reset to x0, advance z
+	movei	#WK_X0,r1
+	load	(r1),r0			; x0
+	nop
+	nop
+	movei	#WK_X,r1
+	store	r0,(r1)			; WK_X = x0
+	movei	#WK_Z,r1
+	load	(r1),r2			; z
+	movei	#WK_Z1,r1
+	load	(r1),r0			; z1
+	nop
+	addq	#1,r2			; z++
+	cmp	r2,r0			; z1 - z
+	movei	#wa_newring,r22
+	jump	MI,(r22)		; z1 < z  ->  z > z1: next ring
+	nop
+	nop
+	movei	#WK_Z,r1
+	store	r2,(r1)			; WK_Z = z+1
+	movei	#walk_col,r22
+	jump	T,(r22)
+	nop
+	nop
+wa_setx:
+	movei	#WK_X,r1
+	store	r0,(r1)			; WK_X = x+1
+	movei	#walk_col,r22
+	jump	T,(r22)
+	nop
+	nop
+wa_newring:
+	movei	#WK_Z0,r1
+	load	(r1),r0			; z0
+	nop
+	nop
+	movei	#WK_Z,r1
+	store	r0,(r1)			; WK_Z = z0
+	movei	#WK_D,r1
+	load	(r1),r0			; d
+	nop
+	nop
+	subq	#1,r0			; d--
+	movei	#all_done,r22
+	jump	MI,(r22)		; d < 0: all rings done
+	nop
+	nop
+	movei	#WK_D,r1
+	store	r0,(r1)			; WK_D = d-1
+	movei	#walk_col,r22
+	jump	T,(r22)
+	nop
+	nop
+
+;---------------------------------------------------------------------
+; Frame done. Tom drew the whole world (bands + ring-walked face pool);
+; the HUD (crosshair, held-block swatch, blink bar) is drawn AFTER this by
+; the 68000 via the CPU span path - the one thing the 68k still rasterizes.
+; Signal the mailbox and stop.
+all_done:
+	move	r30,r1
+	addq	#8,r1
+	store	r31,(r1)		; mailbox[2] = spans
+	movei	#MAGIC_DONE,r0
+	store	r0,(r30)		; mailbox[0] = done
+	movei	#G_CTRL,r1
+	moveq	#0,r0
+	store	r0,(r1)
+	nop
+	nop
+	nop
+	nop
+	nop
+	nop
+	nop
+	nop
+
+;---------------------------------------------------------------------
+; chain_step: advance ONE edge of a chain (reused verbatim).
+;   in:  r24 = current vertex index  r9 = +1 right / -1 left
+;        r10 = y  r6 = n  r21 = ibot  r8 = return address
+;   out: r24 = next index  r25 = x  r23 = step  r29 = end y
+;   exits straight to next_poly when the chain hits ibot.
+;   clobbers r0-r3, r22, r26, r27, r28.
+chain_step:
+	move	r24,r26
+	add	r9,r24
+	cmpq	#0,r24
+	movei	#cs_m1,r22
+	jump	PL,(r22)
+	nop
+	nop
+	add	r6,r24
+cs_m1:
+	cmp	r6,r24
+	movei	#cs_m2,r22
+	jump	MI,(r22)
+	nop
+	nop
+	sub	r6,r24
+cs_m2:
+	cmp	r21,r26
+	movei	#next_poly,r22
+	jump	EQ,(r22)
+	nop
+	nop
+	movei	#SY_BUF,r23
+	move	r24,r0
+	shlq	#2,r0
+	add	r23,r0
+	load	(r0),r25
+	movei	#SX_BUF,r23
+	move	r24,r1
+	shlq	#2,r1
+	add	r23,r1
+	load	(r1),r27
+	move	r26,r2
+	shlq	#2,r2
+	add	r23,r2
+	load	(r2),r28
+	movei	#SY_BUF,r23
+	move	r26,r0
+	shlq	#2,r0
+	add	r23,r0
+	load	(r0),r26
+	move	r25,r29
+	sub	r26,r29
+	cmpq	#0,r29
+	movei	#cs_flat,r22
+	jump	MI,(r22)
+	nop
+	nop
+	jump	EQ,(r22)
+	nop
+	nop
+	move	r27,r0
+	sub	r28,r0
+	move	r0,r1
+	abs	r0
+	move	r0,r2
+	shrq	#16,r2
+	cmp	r29,r2
+	movei	#cs_div,r22
+	jump	CS,(r22)
+	nop
+	nop
+	movei	#$7FFFFFFF,r0
+	movei	#cs_sign,r22
+	jump	T,(r22)
+	nop
+	nop
+cs_div:
+	div	r29,r0
+cs_sign:
+	cmpq	#0,r1
+	movei	#cs_pos,r22
+	jump	PL,(r22)
+	nop
+	nop
+	neg	r0
+cs_pos:
+	move	r0,r23
+	move	r10,r2
+	shlq	#16,r2
+	movei	#$8000,r0
+	add	r0,r2
+	sub	r26,r2
+	cmpq	#0,r2
+	movei	#cs_frlo,r22
+	jump	PL,(r22)
+	nop
+	nop
+	moveq	#0,r2
+cs_frlo:
+	cmp	r29,r2
+	movei	#cs_frok,r22
+	jump	MI,(r22)
+	nop
+	nop
+	jump	EQ,(r22)
+	nop
+	nop
+	move	r29,r2
+cs_frok:
+	move	r25,r29
+	sharq	#16,r29
+	move	r28,r25
+	move	r23,r0
+	move	r2,r1
+	movei	#cs_fmret,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+cs_fmret:
+	add	r0,r25
+	jump	T,(r8)
+	nop
+	nop
+cs_flat:
+	move	r25,r29
+	sharq	#16,r29
+	move	r27,r25
+	moveq	#0,r23
+	jump	T,(r8)
+	nop
+	nop
+
+;---------------------------------------------------------------------
+; fill_band: full-width phrase-mode fill of rows r0..r1 with color32 r2.
+; return via jump (r28). clobbers r0-r3,r22.
+fill_band:
+	move	r1,r3
+	sub	r0,r3			; lines
+	cmpq	#0,r3
+	movei	#fb_done,r22
+	jump	MI,(r22)
+	nop
+	nop
+	jump	EQ,(r22)
+	nop
+	nop
+	movei	#B_CMD,r22
+fb_wait:
+	load	(r22),r1
+	nop
+	nop
+	btst	#0,r1
+	jr	EQ,fb_wait
+	nop
+	nop
+	movei	#A1F_PHR,r1
+	movei	#A1_FLAGS,r22
+	store	r1,(r22)
+	move	r0,r1
+	shlq	#16,r1			; A1_PIXEL = y0<<16 | 0
+	movei	#A1_PIXEL,r22
+	store	r1,(r22)
+	movei	#A1STEP_BAND,r1
+	movei	#A1_STEP,r22
+	store	r1,(r22)
+	movei	#B_SRCD,r22
+	store	r2,(r22)
+	movei	#B_SRCD1,r22
+	store	r2,(r22)
+	move	r3,r1
+	shlq	#16,r1
+	movei	#320,r22
+	or	r22,r1			; B_COUNT = lines<<16 | 320
+	movei	#B_COUNT,r22
+	store	r1,(r22)
+	movei	#BCMD_BAND,r1
+	movei	#B_CMD,r22
+	store	r1,(r22)
+fb_done:
+	jump	T,(r28)
+	nop
+	nop
+
+;---------------------------------------------------------------------
+; sub_fmul: r0 = fmul(r0,r1). clobbers r2,r3,r26,r27. return jump(r28).
+sub_fmul:
+	move	r1,r2
+	sharq	#16,r2
+	move	r0,r3
+	mult	r2,r3
+	move	r0,r26
+	shrq	#16,r26
+	mult	r2,r26
+	move	r2,r27
+	shrq	#16,r27
+	mult	r0,r27
+	nop
+	nop
+	add	r27,r26
+	shlq	#16,r26
+	add	r26,r3
+	move	r0,r26
+	sharq	#16,r26
+	move	r1,r2
+	shlq	#16,r2
+	shrq	#16,r2
+	move	r26,r27
+	mult	r2,r27
+	shrq	#16,r26
+	mult	r2,r26
+	nop
+	nop
+	shlq	#16,r26
+	add	r27,r26
+	add	r26,r3
+	mult	r0,r2
+	nop
+	nop
+	shrq	#16,r2
+	add	r2,r3
+	move	r3,r0
+	jump	T,(r28)
+	nop
+	nop
+
+; sub_fdiv: r0 = fdiv(r0,r1). clobbers r1,r2,r3,r27. return jump(r28).
+sub_fdiv:
+	move	r0,r2
+	xor	r1,r2
+	abs	r0
+	abs	r1
+	move	r0,r3
+	shrq	#16,r3
+	cmp	r1,r3
+	movei	#fdv_div,r27
+	jump	CS,(r27)
+	nop
+	nop
+	movei	#$7FFFFFFF,r0
+	movei	#fdv_sign,r27
+	jump	T,(r27)
+	nop
+	nop
+fdv_div:
+	movei	#G_DIVCTRL,r3
+	moveq	#1,r27
+	store	r27,(r3)
+	div	r1,r0
+fdv_sign:
+	cmpq	#0,r2
+	movei	#fdv_done,r27
+	jump	PL,(r27)
+	nop
+	nop
+	neg	r0
+fdv_done:
+	jump	T,(r28)
+	nop
+	nop
+
+; sub_recip: r0 = 0xFFFFFFFF / r0. clobbers r1,r27. return jump(r28).
+sub_recip:
+	movei	#G_DIVCTRL,r1
+	moveq	#0,r27
+	store	r27,(r1)
+	move	r0,r27
+	movei	#$FFFFFFFF,r0
+	div	r27,r0
+	or	r0,r0
+	movei	#G_DIVCTRL,r1
+	moveq	#1,r27
+	store	r27,(r1)
+	jump	T,(r28)
+	nop
+	nop
+
+; d_at: r0 = plane distance of vertex at byte offset r23. r17 = plane.
+; r10/r12 = x/z bases. clobbers r1,r2. return jump(r21).
+d_at:
+	cmpq	#0,r17
+	movei	#da_lat,r2
+	jump	NE,(r2)
+	nop
+	nop
+	move	r12,r1
+	add	r23,r1
+	load	(r1),r0
+	nop
+	nop
+	movei	#NEAR_Z,r1
+	sub	r1,r0
+	jump	T,(r21)
+	nop
+	nop
+da_lat:
+	move	r10,r1
+	add	r23,r1
+	load	(r1),r0
+	move	r12,r1
+	add	r23,r1
+	load	(r1),r1
+	cmpq	#1,r17
+	movei	#da_right,r2
+	jump	NE,(r2)
+	nop
+	nop
+	add	r1,r0
+	jump	T,(r21)
+	nop
+	nop
+da_right:
+	neg	r0
+	add	r1,r0
+	jump	T,(r21)
+	nop
+	nop
+
+; clip_pass: Sutherland-Hodgman against plane r17. in x/y/z bases
+; r10/r11/r12, out r13/r14/r15, count r16. out count r9. return jump(r24).
+clip_pass:
+	moveq	#0,r9
+	moveq	#0,r8
+cp_loop:
+	cmp	r16,r8
+	movei	#cp_done,r22
+	jump	EQ,(r22)
+	nop
+	nop
+	move	r8,r18
+	addq	#1,r18
+	cmp	r16,r18
+	movei	#cp_j,r22
+	jump	NE,(r22)
+	nop
+	nop
+	moveq	#0,r18
+cp_j:
+	move	r8,r25
+	shlq	#2,r25
+	move	r18,r29
+	shlq	#2,r29
+	move	r25,r23
+	movei	#cp_da,r21
+	movei	#d_at,r22
+	jump	T,(r22)
+	nop
+	nop
+cp_da:
+	move	r0,r19
+	move	r29,r23
+	movei	#cp_db,r21
+	movei	#d_at,r22
+	jump	T,(r22)
+	nop
+	nop
+cp_db:
+	move	r0,r20
+	cmpq	#0,r19
+	movei	#cp_noemit,r22
+	jump	MI,(r22)
+	nop
+	nop
+	move	r9,r23
+	shlq	#2,r23
+	move	r10,r1
+	add	r25,r1
+	load	(r1),r0
+	move	r13,r1
+	add	r23,r1
+	store	r0,(r1)
+	move	r11,r1
+	add	r25,r1
+	load	(r1),r0
+	move	r14,r1
+	add	r23,r1
+	store	r0,(r1)
+	move	r12,r1
+	add	r25,r1
+	load	(r1),r0
+	move	r15,r1
+	add	r23,r1
+	store	r0,(r1)
+	addq	#1,r9
+cp_noemit:
+	move	r19,r0
+	xor	r20,r0
+	cmpq	#0,r0
+	movei	#cp_next,r22
+	jump	PL,(r22)
+	nop
+	nop
+	move	r19,r0
+	move	r19,r1
+	sub	r20,r1
+	movei	#cp_t,r28
+	movei	#sub_fdiv,r22
+	jump	T,(r22)
+	nop
+	nop
+cp_t:
+	move	r0,r19
+	move	r10,r1
+	add	r25,r1
+	load	(r1),r20
+	move	r10,r1
+	add	r29,r1
+	load	(r1),r1
+	move	r19,r0
+	nop
+	sub	r20,r1
+	movei	#cp_x,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+cp_x:
+	add	r20,r0
+	move	r9,r2
+	shlq	#2,r2
+	move	r13,r1
+	add	r2,r1
+	store	r0,(r1)
+	move	r11,r1
+	add	r25,r1
+	load	(r1),r20
+	move	r11,r1
+	add	r29,r1
+	load	(r1),r1
+	move	r19,r0
+	nop
+	sub	r20,r1
+	movei	#cp_y,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+cp_y:
+	add	r20,r0
+	move	r9,r2
+	shlq	#2,r2
+	move	r14,r1
+	add	r2,r1
+	store	r0,(r1)
+	move	r12,r1
+	add	r25,r1
+	load	(r1),r20
+	move	r12,r1
+	add	r29,r1
+	load	(r1),r1
+	move	r19,r0
+	nop
+	sub	r20,r1
+	movei	#cp_z,r28
+	movei	#sub_fmul,r22
+	jump	T,(r22)
+	nop
+	nop
+cp_z:
+	add	r20,r0
+	move	r9,r2
+	shlq	#2,r2
+	move	r15,r1
+	add	r2,r1
+	store	r0,(r1)
+	addq	#1,r9
+cp_next:
+	cmpq	#8,r9
+	movei	#cp_done,r22
+	jump	PL,(r22)
+	nop
+	nop
+	addq	#1,r8
+	movei	#cp_loop,r22
+	jump	T,(r22)
+	nop
+	nop
+cp_done:
+	jump	T,(r24)
+	nop
+	nop
+
+; Per-face corner codes: c0 | c1<<8 | c2<<16 | c3<<24 (low byte = corner
+; 0). c = xbit | ybit<<1 | zbit<<2. Order = core/world.c face_vtx[].
+	.align	4
+facetab:
+	dc.l	$06070302	; TOP    {2,3,7,6}
+	dc.l	$00010504	; BOTTOM {4,5,1,0}
+	dc.l	$05010307	; EAST   {7,3,1,5} - reversed: side winding was inverted
+	dc.l	$00040602	; WEST   {2,6,4,0}
+	dc.l	$04050706	; SOUTH  {6,7,5,4}
+	dc.l	$01000203	; NORTH  {3,2,0,1}

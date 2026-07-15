@@ -1,0 +1,32 @@
+; gpu_idle.gas - tiny GPU "interrupt host" for the GameDrive GPU file
+; handler (title-attract streaming).
+;
+; The JagGD BIOS's GPU read path (GD_InitGPURead + GD_FRead flags=GPU) is
+; INTERRUPT-driven: the BIOS installs a 224-byte handler in GPU RAM and
+; patches the GPU interrupt table; the GameDrive then raises the external
+; interrupt (Jerry J_EXTENA -> Tom "DSP" interrupt, vector $F03010) and
+; the handler moves 32 bytes per interrupt. That only works if the GPU is
+; RUNNING with G_DSPENA set - a halted GPU takes no interrupts, and the
+; first GPU-flag GD_FRead spins forever (hardware-confirmed hang,
+; 2026-07-07). This program is the minimal host: enable the DSP interrupt,
+; select register bank 1 (the FAST handler clobbers the INTERRUPT bank's
+; r24-r31, i.e. bank 0), and spin.
+;
+; Loaded at $F03180: clear of the interrupt vectors ($F03000-$F0304F) and
+; of the 224-byte handler blob the 68000 places at $F03080.
+;
+; Hazard rules: 2 delay slots after jump.
+        .gpu
+        .org    $F03180
+
+G_FLAGS_ADR .equ $F02100
+FLAGVAL     .equ $00004020      ; REGPAGE (bank 1) | G_DSPENA
+
+        movei   #G_FLAGS_ADR, r30
+        movei   #FLAGVAL, r29
+        store   r29, (r30)
+spin:
+        movei   #spin, r28
+        jump    (r28)
+        nop
+        nop

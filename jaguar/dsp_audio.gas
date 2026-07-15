@@ -1,0 +1,132 @@
+; dsp_audio.gas - Jerry DSP streaming PCM player (rmac .dsp kernel).
+;
+; Plays 8-bit SIGNED mono PCM to the I2S DAC, one sample per I2S (serial-clock)
+; interrupt, looping forever over a DRAM RING buffer. The whole player runs on
+; the DSP: the 68000 sets SCLK/SMODE, fills a param block with the ring bounds,
+; and starts the DSP. From then on Jerry streams the ring to the DAC and the
+; 68000 only tops the ring up (music_service) -- so title music costs the render
+; nothing and cannot drop a frame.
+;
+; Structure follows a proven, standard I2S-interrupt sample-replay pattern, reconstructed and simplified: the host
+; pre-resamples the song to the EXACT hardware playback rate, so there is no
+; pitch accumulator -- the read pointer steps one byte per interrupt. The
+; minimal ISR only acknowledges the interrupt and raises a wake flag; the main
+; loop fetches the next sample, writes both DAC channels, and spins until the
+; next interrupt.
+;
+; base..end IS the DRAM ring: when the read pointer reaches `end` it wraps back
+; to `base` (the 68000 keeps fresh song data flowing into the region behind the
+; read pointer). The read pointer is PUBLISHED to PARAMS+12 every sample so the
+; 68000 (music_service) can measure how much the DSP has drained and refill it.
+;
+;   [PARAMS+0]  = ring base  address (byte ptr into low DRAM, < 0x40000)
+;   [PARAMS+4]  = ring end   address (one past the last ring byte)
+;   [PARAMS+8]  = volume 0..256 (256 = unity), live-updatable
+;   [PARAMS+12] = read pointer  (DSP writes; 68000 reads to track drain)
+;
+; RISC rules obeyed (same core as the GPU kernels): movei is 6 bytes; interrupt
+; vectors sit at D_RAM + n*$10; >=2 instrs after a load before its value is used;
+; 2 nops after every jump; only MI/PL/EQ/NE/T condition codes. r31 is the stack
+; pointer; the ISR owns r27-r31, the main loop owns r0-r26 -- so the main loop's
+; state (pointers, sample) survives across the wait-for-interrupt spin.
+
+D_RAM    .equ $F1B000        ; DSP local RAM base; entry + irq vectors here
+D_FLAGS  .equ $F1A100        ; DSP flags (IMASK + irq enable/clear)
+L_I2S    .equ $F1A148        ; LTXD: left  DAC sample (write)
+R_I2S    .equ $F1A14C        ; RTXD: right DAC sample (write)
+PARAMS   .equ $F1B800        ; param block the 68000 fills before DSPGO
+VOLUME   .equ $F1B808        ; PARAMS+8: 0..256 gain (256 = unity), live-updatable
+READP    .equ $F1B80C        ; PARAMS+12: published read pointer (68000 reads it)
+
+        .dsp
+        .org    D_RAM
+
+; --- $F1B000: reset / CPU-interrupt vector -> jump into the player -----------
+        movei   #dsp_main,r0
+        jump    (r0)
+        nop                     ; delay slot (executes before the jump lands)
+        nop                     ; pad...
+        nop                     ; ...exactly up to the I2S vector at D_RAM+$10
+        nop
+
+; --- $F1B010: I2S interrupt vector -------------------------------------------
+; r28 = &D_FLAGS, r31 = DSP stack (both set up in dsp_main). Acknowledge the
+; interrupt (clear IMASK, pulse I2SCLR), raise the wake flag, and return.
+dsp_int:
+        load    (r28),r29       ; r29 = current D_FLAGS
+        bclr    #3,r29          ; clear IMASK  -> interrupt serviced
+        load    (r31),r30       ; pop return address off the DSP stack
+        bset    #10,r29         ; set I2SCLR  -> clears the I2S latch on write-back
+        addq    #4,r31          ; adjust stack pointer
+        addq    #2,r30          ; advance return address past the interrupted op
+        movei   #1,r27          ; raise the wake flag the main loop polls
+        jump    (r30)           ; return from interrupt
+        store   r29,(r28)       ; (delay slot) write flags: clear latch + unmask
+
+; --- player main -------------------------------------------------------------
+dsp_main:
+        movei   #dsp_stack,r31  ; DSP stack pointer
+        moveta  r31,r31         ; mirror SP into the alternate register bank
+        movei   #D_FLAGS,r28    ; r28 -> D_FLAGS (used by the ISR)
+
+        movei   #PARAMS,r1      ; read the ring bounds
+        load    (r1),r20        ; r20 = cur = base
+        addq    #4,r1
+        load    (r1),r21        ; r21 = end
+        nop
+
+        movei   #L_I2S,r14      ; r14 -> LTXD (left  channel)
+        movei   #R_I2S,r15      ; r15 -> RTXD (right channel)
+        movei   #VOLUME,r6      ; r6 -> volume param (re-read every sample)
+        movei   #dsp_loop,r2    ; keep the loop top in a reg for a fast jump
+        movei   #READP,r16      ; r16 -> published read-pointer slot
+
+        load    (r28),r0        ; enable the I2S interrupt
+        bset    #5,r0           ; D_I2SENA
+        store   r0,(r28)
+
+dsp_loop:
+        loadb   (r20),r0        ; r0 = next sample byte (zero-extended)
+        nop                     ; load-use latency
+        nop
+        shlq    #24,r0          ; byte -> top...
+        sharq   #24,r0          ; ...arith shift back: signed 8-bit (-128..127)
+        load    (r6),r7         ; r7 = volume (0..256; 256 = full)
+        nop                     ; load-use latency
+        nop
+        imult   r7,r0           ; r0 = sample * volume = signed 16-bit DAC value
+        nop                     ; mult latency (2 instrs before reading product)
+        nop
+        move    r0,r1           ; right = left (mono)
+
+        addq    #1,r20          ; advance to the next sample
+        move    r20,r3
+        sub     r21,r3          ; r3 = cur - end   (MI: still inside the ring)
+        movei   #no_wrap,r4
+        jump    MI,(r4)         ; cur < end -> keep streaming
+        nop
+        nop
+        movei   #PARAMS,r4      ; hit the end -> wrap back to the ring start
+        load    (r4),r20        ; cur = base
+        nop
+        nop
+no_wrap:
+        store   r20,(r16)       ; PUBLISH the read pointer (68000 tracks drain)
+        moveq   #0,r27          ; clear the wake flag
+        movei   #wait_int,r5    ; spin target
+wait_int:
+        cmpq    #1,r27          ; wait for the I2S interrupt (r27 := 1 in the ISR)
+        jump    NE,(r5)         ; not yet -> keep spinning
+        nop
+        nop
+        store   r0,(r14)        ; LTXD <- left
+        store   r1,(r15)        ; RTXD <- right
+        jump    T,(r2)          ; next sample (r2 = dsp_loop)
+        nop
+        nop
+
+; --- DSP stack: grows down from dsp_stack into the reserved space above it ----
+        .phrase
+        dc.l    0,0,0,0,0,0,0,0
+dsp_stack:
+        dc.l    0,0
